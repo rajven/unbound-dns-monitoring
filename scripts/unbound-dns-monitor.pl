@@ -703,16 +703,17 @@ sub init_ipsets {
 sub save_ipsets {
     log_info("Saving ipsets to $ipset_dir...");
 
-    # pattern sets plus the routing sets from ROUTE_VPN_IPSETS (they are not
-    # in UNBOUND_IPSETS, but must be restored at boot like everything else)
-    my %save_list = map { $_ => 1 } (
-        keys %ipsets,
-        grep { defined && length } values %route_ipsets,
-    );
+    # pattern sets plus the routing sets from ROUTE_VPN_IPSETS and, when the
+    # bypass is on, the YouTube set (they are not in UNBOUND_IPSETS, but must
+    # be restored at boot like everything else)
+    my @route_sets = grep { defined && length } values %route_ipsets;
+    push @route_sets, $YTB_ROUTES_IPSET if $youtube_direct;
+
+    my %save_list = map { $_ => 1 } (keys %ipsets, @route_sets);
     # routing sets are created by the route scripts and may not exist (no
     # tunnel up yet) - their absence is not a save error
     my %is_route_only = map { $_ => 1 }
-        grep { !exists $ipsets{$_} } values %route_ipsets;
+        grep { !exists $ipsets{$_} } @route_sets;
 
     foreach my $set (sort keys %save_list) {
         my $file = "$ipset_dir/$set.conf";

@@ -68,14 +68,18 @@ replace_atomic() {
     if "$IPSET" list "${name}_new" &>/dev/null; then
         "$IPSET" destroy "${name}_new" 2>/dev/null
     fi
-    # Extract type from conf to create empty set (necessary before restore)
-    local type=$(sed -n -E 's/^create\s+'"$name"'\s+(\S+).*/\1/p' "$conf" | head -1)
-    if [ -z "$type" ]; then
+    # Extract the full create options from the conf (type plus the original
+    # family/hashsize/maxelem/comment/timeout as saved) and re-target them at
+    # the temp set, so it is built exactly like the production one was; the
+    # plain type would fall back to ipset defaults, and the create line from
+    # the restore stream would be silently ignored (-!) on the existing set
+    local create_opts=$(sed -n -E 's/^create\s+'"$name"'\s+(.+)$/\1/p' "$conf" | head -1)
+    if [ -z "$create_opts" ]; then
         log_failure_msg "Cannot determine type for $name from $conf"
         rm -f "$tmpfile"
         return 1
     fi
-    if ! "$IPSET" create "${name}_new" "$type" comment 2>/dev/null; then
+    if ! "$IPSET" create "${name}_new" $create_opts 2>/dev/null; then
         log_failure_msg "Cannot create temporary set ${name}_new"
         rm -f "$tmpfile"
         return 1

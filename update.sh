@@ -6,7 +6,8 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="/etc/unbound-dns-monitor/unbound-dns-monitor.cfg"
 
-# Inserts variables after a marker if they are not in the config yet
+# Inserts variables after a marker if they are not in the config yet.
+# The marker matches as a line PREFIX, so 'VAR=' also matches 'VAR="value"'
 insert_vars_after() {
     local after="$1"
     shift
@@ -32,7 +33,7 @@ insert_vars_after() {
     
     while IFS= read -r line; do
         echo "$line" >> "$tmp"
-        if [[ -n "$after" && "$line" == "$after" ]]; then
+        if [[ -n "$after" && "$line" == "$after"* ]]; then
             for var in "${vars_to_add[@]}"; do
                 echo "$var" >> "$tmp"
             done

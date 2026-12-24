@@ -106,20 +106,20 @@ log_info("Processed $exceptions_count total exception subnets, added $added_exce
 my %ipsets = %{$config{UNBOUND_IPSETS}};
 my %ipsets_data;
 
+# Routing ipsets (ROUTE_VPN_IPSETS: iface -> ipset name). They are not
+# pattern-driven and do not appear in UNBOUND_IPSETS, but they must survive
+# a reboot like the pattern sets: ipset-utils.sh start restores every conf
+# file in $ipset_dir, so the daemon saves them as well
+my %route_ipsets = %{ $config{'ROUTE_VPN_IPSETS'} // {} };
+
 my @search_rules;
 
 foreach my $row (@{$config{UNBOUND_PATTERNS_ARRAY}}) {
-    my $domain = $row->{key};
-    my $value = $row->{value};
-    my $punycode_domain = eval { domain_to_ascii($domain) } // $domain;
-    $punycode_domain =~ s/^\s*\.//g;
-    $punycode_domain =~ s/\.\s*$//g;
-    my $escaped = quotemeta($punycode_domain);
     push @search_rules, {
-        regex => qr/(?:^|\.)${escaped}$/i,
-        ipset => $value,
-        pattern => $domain,
-        original_key => $row->{key}
+        %{ build_domain_rule($row->{key}) },
+        ipset        => $row->{value},
+        pattern      => $row->{key},
+        original_key => $row->{key},
     };
 }
 
@@ -131,16 +131,10 @@ my @always_rules;
 foreach my $row (@{ $config{'CHECK_ALWAYS_ARRAY'} // [] }) {
     my $domain = $row->{key} // '';
     next if $domain =~ /^\s*#/;
-    my $punycode_domain = eval { domain_to_ascii($domain) } // $domain;
-    $punycode_domain =~ s/^\s*\.//g;
-    $punycode_domain =~ s/\.\s*$//g;
+    my $rule = build_domain_rule($domain);
     # an empty entry would match every queried name
-    next unless length $punycode_domain;
-    my $escaped = quotemeta($punycode_domain);
-    push @always_rules, {
-        regex  => qr/(?:^|\.)${escaped}$/i,
-        domain => lc($punycode_domain),
-    };
+    next unless length $rule->{domain};
+    push @always_rules, $rule;
 }
 if (@always_rules) {
     log_info("CHECK_ALWAYS: " . scalar(@always_rules) . " domain(s) bypass the query cache: "
@@ -329,6 +323,22 @@ while (1) {
 }
 
 exit;
+
+# Compile a suffix-match rule for a config domain entry: IDN -> punycode,
+# trim leading/trailing dots, then build "(?:^|\.)escaped$" so the rule
+# matches the name itself and all of its subdomains. Shared by the
+# UNBOUND_PATTERNS and CHECK_ALWAYS rule sets.
+sub build_domain_rule {
+    my ($domain) = @_;
+    my $punycode_domain = eval { domain_to_ascii($domain) } // $domain;
+    $punycode_domain =~ s/^\s*\.//g;
+    $punycode_domain =~ s/\.\s*$//g;
+    my $escaped = quotemeta($punycode_domain);
+    return {
+        regex  => qr/(?:^|\.)${escaped}$/i,
+        domain => lc($punycode_domain),
+    };
+}
 
 sub match_domain {
     my ($domain) = @_;
@@ -693,9 +703,25 @@ sub init_ipsets {
 sub save_ipsets {
     log_info("Saving ipsets to $ipset_dir...");
 
-    foreach my $set (keys %ipsets) {
+    # pattern sets plus the routing sets from ROUTE_VPN_IPSETS (they are not
+    # in UNBOUND_IPSETS, but must be restored at boot like everything else)
+    my %save_list = map { $_ => 1 } (
+        keys %ipsets,
+        grep { defined && length } values %route_ipsets,
+    );
+    # routing sets are created by the route scripts and may not exist (no
+    # tunnel up yet) - their absence is not a save error
+    my %is_route_only = map { $_ => 1 }
+        grep { !exists $ipsets{$_} } values %route_ipsets;
+
+    foreach my $set (sort keys %save_list) {
         my $file = "$ipset_dir/$set.conf";
         my $tmp  = "$file.tmp";
+
+        if ($is_route_only{$set} && system("$IPSET list -n $set >/dev/null 2>&1") != 0) {
+            log_debug("Routing ipset $set does not exist, nothing to save");
+            next;
+        }
 
         my $cmd = "$IPSET save $set > $tmp 2>/dev/null";
         my $res = system($cmd);
@@ -823,12 +849,6 @@ sub _split_array_tokens {
             next;
         }
 
-        # unquoted ')' closes the array
-        if ($char eq ')') {
-            $closed = 1;
-            last;
-        }
-
         # unquoted comment up to the end of the line
         if ($char eq '#') {
             last;
@@ -838,6 +858,8 @@ sub _split_array_tokens {
         while ($i < $len) {
             $char = substr($content, $i, 1);
             last if $char =~ /\s/;
+            # an unquoted ')' closes the array (also right after an item:
+            # "foo)" and a bare ")" between items both end up here)
             if ($char eq ')') {
                 $closed = 1;
                 last;

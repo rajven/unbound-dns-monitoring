@@ -37,7 +37,6 @@ create_temp_ipset_file() {
     # This handles lines: "create name hash:ip ..." -> "create name_new hash:ip ..."
     # and "add name 1.2.3.4 ..." -> "add name_new 1.2.3.4 ..."
     sed -E "
-        s/^([[:space:]]*)(create|add)[[:space:]]+$name([[:space:]]|$)/\1\2 ${name}_new\3/g;
         s/^([[:space:]]*)(create|add)[[:space:]]+$name([[:space:]]|$)/\1\2 ${name}_new\3/g
     " "$conf" > "$tmpfile"
 

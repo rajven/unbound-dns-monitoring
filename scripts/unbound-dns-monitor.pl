@@ -208,15 +208,6 @@ my $last_prune_time = time();
 # Timestamps of IPs registered in $dns_cache (needed to prune old entries)
 my %dns_cache_added_at;
 
-# In-memory caches grow with every query/IP seen (see prune_caches), so they
-# are pruned periodically. The pruning interval equals mute_time: by then all
-# mute entries are expired anyway, so dropping them does not change behavior.
-my $prune_interval = $mute_time;
-my $last_prune_time = time();
-
-# Timestamps of IPs registered in $dns_cache (needed to prune old entries)
-my %dns_cache_added_at;
-
 # Log file path
 my $log_file = '/var/log/unbound/unbound.log';
 
@@ -269,12 +260,6 @@ while (1) {
         while (my $logline = $unbound_log->read) {
             next unless $logline;
             chomp($logline);
-
-            # Periodic cleanup to keep the caches bounded
-            if (time() - $last_prune_time >= $prune_interval) {
-                prune_caches();
-                $last_prune_time = time();
-            }
 
             # Periodic cleanup to keep the caches bounded
             if (time() - $last_prune_time >= $prune_interval) {

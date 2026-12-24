@@ -68,9 +68,22 @@ my $YTB_ROUTES_IPSET = $config{'ROUTE_YOUTUBE_IPSET'} || 'route_youtube';
 
 # === LOGGING SETUP ===
 
-my $DEBUG = 0;
-my $LOG_LEVEL = $config{'LOG_LEVEL'} // 'INFO';
-if ($LOG_LEVEL eq 'DEBUG') { $DEBUG=1; }
+# Log level of this daemon. Only messages of the configured level and above
+# are written; the same levels as in dns-monitor-lib.sh:
+#   DEBUG - everything
+#   INFO  - info, warnings, errors (default)
+#   WARN  - warnings, errors
+#   ERROR - errors only
+my %LOG_LEVELS = (
+    DEBUG => 0,
+    INFO  => 1,
+    WARN  => 2,
+    ERROR => 3,
+);
+
+my $LOG_LEVEL = uc($config{'LOG_LEVEL'} // 'INFO');
+$LOG_LEVEL = 'INFO' unless exists $LOG_LEVELS{$LOG_LEVEL};
+my $LOG_THRESHOLD = $LOG_LEVELS{$LOG_LEVEL};
 
 # === LOCKING AND INITIALIZATION ===
 
@@ -626,11 +639,15 @@ sub prepare_comment {
 
 sub log_message {
     my ($level, $message) = @_;
+    # WARNING is the name used in the daemon, WARN in the shell library
+    my $weight = ($level eq 'WARNING') ? $LOG_LEVELS{WARN} : $LOG_LEVELS{$level};
+    $weight = $LOG_LEVELS{INFO} unless defined $weight;
+    return if $weight < $LOG_THRESHOLD;
     print "[$level] $message\n";
 }
 
 sub log_debug {
-    log_message("DEBUG", $_[0]) if $DEBUG;
+    log_message("DEBUG", $_[0]);
 }
 
 sub log_info {

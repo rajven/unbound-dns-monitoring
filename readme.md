@@ -113,6 +113,11 @@ journalctl -u unbound-dns-monitor -b | grep -E 'Query cache|CHECK_ALWAYS:'
 (`ProtectSystem=strict`, ограничение capabilities до `CAP_NET_ADMIN`/`CAP_NET_RAW`).
 Debug-лог демона включается `LOG_LEVEL="DEBUG"` в конфиге.
 
+Уровень `LOG_LEVEL` фильтрует сообщения и демона, и shell-скриптов:
+`DEBUG` — всё, `INFO` (по умолчанию) — info/warning/error, `WARN` — warning/error,
+`ERROR` — только ошибки. Демон пишет в stdout (journald), shell-скрипты — в syslog
+(тег `dns-monitor-<скрипт>`).
+
 Дополнительно из комплекта:
 
 - **OpenVPN-сервер**: `etc/openvpn/server/acl/user_acl` при `client-connect`

@@ -12,7 +12,11 @@ insert_vars_after() {
     shift
     local vars=("$@")
     local tmp=$(mktemp)
-    local -a vars_to_add
+    # initialized explicitly: an unset array makes ${#vars[@]} fail under set -u
+    local -a vars_to_add=()
+    # must be local: without it a successful insertion in an earlier call
+    # would make a later call skip the "append at the end" branch
+    local inserted=0
     
     for var in "${vars[@]}"; do
         local key="${var%%=*}"
@@ -102,6 +106,14 @@ insert_vars_after \
 insert_vars_after \
     'ROUTE_YOUTUBE_IPSET="route_youtube"' \
     'ROUTE_YOUTUBE_ADD_MODE="NET24"'
+
+# Query cache of the daemon and the list of domains that bypass it
+# (CHECK_ALWAYS is an array: an empty list means that no domain bypasses
+# the cache; the format is described in the config template)
+insert_vars_after \
+    'DNS_RESOLVER="127.0.0.1"' \
+    'CACHE_ENABLED="yes"' \
+    'CHECK_ALWAYS=()'
 
 # 4. Copy configuration templates
 log_info "Copying configuration templates..."

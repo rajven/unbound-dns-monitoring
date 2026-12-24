@@ -21,8 +21,9 @@ use Net::Patricia;
 use Net::DNS;
 use Net::IDN::Encode qw(domain_to_ascii domain_to_unicode);
 
-# config
-my $CONFIG_FILE = '/etc/unbound-dns-monitor/unbound-dns-monitor.cfg';
+# config. An alternative config file may be given as the first argument;
+# the systemd unit starts the daemon without arguments
+my $CONFIG_FILE = shift(@ARGV) // '/etc/unbound-dns-monitor/unbound-dns-monitor.cfg';
 
 # Read the config
 my %config = read_bash_config($CONFIG_FILE);
@@ -46,6 +47,16 @@ if ($hook_enabled =~ /^(yes|1|on|true)$/i) {
     $hook_enabled = 1;
 } else {
     $hook_enabled = 0;
+}
+
+# Query cache of this daemon: a processed A/HTTPS query is remembered for
+# mute_time and repeated queries for the same name are skipped. With
+# CACHE_ENABLED="no" (or 0/off/false) every matching query is resolved and
+# processed again, so changed addresses reach the ipsets right away. Any
+# other value, including unset, keeps the cache on (previous behaviour)
+my $cache_enabled = 1;
+if (defined $config{'CACHE_ENABLED'} && $config{'CACHE_ENABLED'} =~ /^(no|0|off|false)$/i) {
+    $cache_enabled = 0;
 }
 
 my $dns_resolver = $config{'DNS_RESOLVER'} || '127.0.0.1';
@@ -112,6 +123,35 @@ foreach my $row (@{$config{UNBOUND_PATTERNS_ARRAY}}) {
     };
 }
 
+# Domains that bypass the query cache (CHECK_ALWAYS): every query for them or
+# for their subdomains is processed again, as if the cache were disabled.
+# The entries are matched the same way as UNBOUND_PATTERNS: as a suffix of the
+# queried name
+my @always_rules;
+foreach my $row (@{ $config{'CHECK_ALWAYS_ARRAY'} // [] }) {
+    my $domain = $row->{key} // '';
+    next if $domain =~ /^\s*#/;
+    my $punycode_domain = eval { domain_to_ascii($domain) } // $domain;
+    $punycode_domain =~ s/^\s*\.//g;
+    $punycode_domain =~ s/\.\s*$//g;
+    # an empty entry would match every queried name
+    next unless length $punycode_domain;
+    my $escaped = quotemeta($punycode_domain);
+    push @always_rules, {
+        regex  => qr/(?:^|\.)${escaped}$/i,
+        domain => lc($punycode_domain),
+    };
+}
+if (@always_rules) {
+    log_info("CHECK_ALWAYS: " . scalar(@always_rules) . " domain(s) bypass the query cache: "
+        . join(", ", map { $_->{domain} } @always_rules));
+    if (!$cache_enabled) {
+        log_info("CHECK_ALWAYS has no additional effect while the cache is disabled");
+    }
+} else {
+    log_info("CHECK_ALWAYS: no domains bypass the query cache");
+}
+
 # Initialize ipsets
 eval {
     init_ipsets();
@@ -168,6 +208,15 @@ my $last_prune_time = time();
 # Timestamps of IPs registered in $dns_cache (needed to prune old entries)
 my %dns_cache_added_at;
 
+# In-memory caches grow with every query/IP seen (see prune_caches), so they
+# are pruned periodically. The pruning interval equals mute_time: by then all
+# mute entries are expired anyway, so dropping them does not change behavior.
+my $prune_interval = $mute_time;
+my $last_prune_time = time();
+
+# Timestamps of IPs registered in $dns_cache (needed to prune old entries)
+my %dns_cache_added_at;
+
 # Log file path
 my $log_file = '/var/log/unbound/unbound.log';
 
@@ -194,6 +243,11 @@ my $resolver = Net::DNS::Resolver->new(
 log_info("Starting DNS monitor script");
 log_debug("Debug mode is enabled");
 log_info("Mute time set to $mute_time seconds");
+if ($cache_enabled) {
+    log_info("Query cache enabled (CACHE_ENABLED): repeated queries for a name are skipped within mute_time");
+} else {
+    log_info("Query cache disabled (CACHE_ENABLED): every matching query is processed");
+}
 log_info("Log file: $log_file");
 
 # Main infinite log-processing loop
@@ -222,6 +276,12 @@ while (1) {
                 $last_prune_time = time();
             }
 
+            # Periodic cleanup to keep the caches bounded
+            if (time() - $last_prune_time >= $prune_interval) {
+                prune_caches();
+                $last_prune_time = time();
+            }
+
             log_info("Processing log line: $logline");
 
             if ($logline =~ /info:\s+[\d\.]+\s+([^\s]+)\.\s+(A|HTTPS)\s+IN\s*$/) {
@@ -232,14 +292,22 @@ while (1) {
 
                 log_info("Found $q_type query for domain: $domain");
 
-                if (exists $processed_domains{$domain}{$q_type}) {
+                # Query cache: skip names handled recently. It is bypassed for
+                # the domains from CHECK_ALWAYS and when the cache is disabled,
+                # so they are resolved and processed on every query
+                my $check_always = is_check_always($domain);
+                my $use_cache = $cache_enabled && !$check_always;
+                if ($use_cache && exists $processed_domains{$domain}{$q_type}) {
                     my $time_since = time() - $processed_domains{$domain}{$q_type};
                     if ($time_since < $mute_time) {
                         log_info("Skipping $domain (processed $time_since seconds ago, mute_time=$mute_time)");
                         next;
                     }
                 }
-                $processed_domains{$domain}{$q_type} = time();
+                $processed_domains{$domain}{$q_type} = time() if $use_cache;
+                if ($check_always) {
+                    log_info("Domain $domain is in CHECK_ALWAYS, processed on every query");
+                }
 
                 my $action = match_domain($domain);
                 if (!$action) {
@@ -287,6 +355,17 @@ sub match_domain {
         }
     }
     return undef;
+}
+
+# True when the queried name is listed in CHECK_ALWAYS itself or as one of
+# its subdomains
+sub is_check_always {
+    my ($domain) = @_;
+    return 0 unless @always_rules;
+    foreach my $rule (@always_rules) {
+        return 1 if $domain =~ $rule->{regex};
+    }
+    return 0;
 }
 
 # Resolve domain recursively, return list of unique IPv4 addresses
@@ -667,40 +746,18 @@ sub read_bash_config {
 
         # 1. Handle the beginning of an array
         # Supports: VAR=(, declare -A VAR=(, declare -gA VAR=(, declare -g -A VAR=(
+        # The array may also be closed on the same line: VAR=( item1 item2 )
         if (!$in_array && $line =~ /^\s*(?:declare\s+(?:-[a-zA-Z]+\s*)+)?(\S+)\s*=\s*\((.*)$/) {
             $array_name = $1;
             $in_array = 1;
-            my $rest = $2;
-
-            # If there is content on the same line (rare, but happens)
-            if ($rest =~ /\S/) {
-                # Remove the closing bracket when it is on the same line
-                $rest =~ s/\)\s*$//;
-                my $item = _parse_array($rest);
-                foreach my $key (keys %$item) {
-                    $config{$array_name}{$key} = $item->{$key};
-                    my %row = (key => $key, value => $item->{$key});
-                    push(@{$config{$array_name.'_ARRAY'}}, \%row);
-                }
-            }
+            $in_array = 0 if _store_array_items(\%config, $array_name, $2);
             next;
         }
 
-        # 2. Handle the end of an array
-        if ($in_array && $line =~ /^\s*\)\s*$/) {
-            $array_name = '';
-            $in_array = 0;
-            next;
-        }
-
-        # 3. Handle the items inside an array
+        # 2. Handle the end of an array and the items inside it: an unquoted
+        # ')' closes the array, also when it follows the last item on its line
         if ($in_array) {
-            my $item = _parse_array($line);
-            foreach my $key (keys %$item) {
-                $config{$array_name}{$key} = $item->{$key};
-                my %row = (key => $key, value => $item->{$key});
-                push(@{$config{$array_name.'_ARRAY'}}, \%row);
-            }
+            $in_array = 0 if _store_array_items(\%config, $array_name, $line);
             next;
         }
 
@@ -717,23 +774,104 @@ sub read_bash_config {
     return %config;
 }
 
-# === PARSE ARRAY LINE ===
-sub _parse_array {
+# === PARSE ARRAY ITEMS ===
+# Store the items parsed from one line of an array definition
+sub _store_array_items {
+    my ($config_ref, $array_name, $content) = @_;
+    my ($rows, $closed) = _parse_array_content($content);
+
+    foreach my $row (@$rows) {
+        $config_ref->{$array_name}{$row->{key}} = $row->{value};
+    }
+    push(@{$config_ref->{$array_name.'_ARRAY'}}, @$rows);
+
+    return $closed;
+}
+
+# Parse the items of one line of an array definition. Both forms found in
+# the config are supported: [key]=value (maps such as UNBOUND_PATTERNS) and
+# bare values (plain lists such as DETECT_IP_DOMAINS or CHECK_ALWAYS); a bare
+# value is stored as key and value at once. Returns the list of rows and a
+# flag telling whether an unquoted ')' closed the array on this line
+sub _parse_array_content {
     my ($content) = @_;
-    my %result;
+    my ($tokens, $closed) = _split_array_tokens($content);
+    my @rows;
 
-    $content =~ s/^\s+//;
-    $content =~ s/\s+$//;
-    $content =~ s/,$//;
-    $content =~ s/\"//g;
+    foreach my $token (@$tokens) {
+        $token =~ s/^\s+//;
+        $token =~ s/\s+$//;
+        # tolerate a trailing comma after an item
+        $token =~ s/,$//;
+        next unless length $token;
 
-    # Support both formats: [key]=value and key=value
-    # \[? ... \]? - optional square brackets around the key
-    if ($content =~ /^\[?([^\]=]+)\]?\s*=\s*(.*)\s*$/) {
-        $result{$1} = $2;
+        # Support both formats: [key]=value and key=value
+        # \[? ... \]? - optional square brackets around the key
+        if ($token =~ /^\[?([^\]=]+)\]?\s*=\s*(.*)\s*$/) {
+            push(@rows, { key => $1, value => $2 });
+        } else {
+            push(@rows, { key => $token, value => $token });
+        }
     }
 
-    return \%result;
+    return (\@rows, $closed);
+}
+
+# Split the content of an array definition into items the way bash does:
+# whitespace separates items, quoted parts keep their spaces (the quotes are
+# dropped), an unquoted ')' closes the array and an unquoted '#' at the start
+# of an item begins a comment. Returns the list of items and a flag telling
+# whether the array was closed on this line
+sub _split_array_tokens {
+    my ($content) = @_;
+    my @tokens;
+    my $closed = 0;
+    my $i = 0;
+    my $len = length $content;
+
+    while ($i < $len) {
+        my $char = substr($content, $i, 1);
+
+        # whitespace between items
+        if ($char =~ /\s/) {
+            $i++;
+            next;
+        }
+
+        # unquoted ')' closes the array
+        if ($char eq ')') {
+            $closed = 1;
+            last;
+        }
+
+        # unquoted comment up to the end of the line
+        if ($char eq '#') {
+            last;
+        }
+
+        my $token = '';
+        while ($i < $len) {
+            $char = substr($content, $i, 1);
+            last if $char =~ /\s/;
+            if ($char eq ')') {
+                $closed = 1;
+                last;
+            }
+            if ($char eq '"' || $char eq "'") {
+                my $end = index($content, $char, $i + 1);
+                $end = $len if $end < 0;    # unterminated quote: take the rest
+                $token .= substr($content, $i + 1, $end - $i - 1);
+                $i = $end + 1;
+                next;
+            }
+            $token .= $char;
+            $i++;
+        }
+        push(@tokens, $token) if length $token;
+        last if $closed;
+    }
+
+    return (\@tokens, $closed);
 }
 
 # === LOAD IPSET INTO PATRICIA ===
